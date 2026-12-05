@@ -16,3 +16,109 @@
 
 - git ls-files shows only .env.example as an env file (no secrets tracked)
 - .gitignore covers .env*, certs/, *.pem, *.key, logs/, *.log
+
+## Block 2: Host preparation
+
+### Permission matrix (owner group mode path)
+```
+deployer taskpulse 750 /opt/taskpulse
+deployer taskpulse 750 /opt/taskpulse/config
+deployer taskpulse 750 /opt/taskpulse/scripts
+deployer taskpulse 750 /opt/taskpulse/logs
+```
+Mode 750 = owner full access, group read/enter, others nothing. No chmod 777 used.
+
+### Firewall (ufw status)
+```
+Status: active
+Logging: on (low)
+Default: deny (incoming), allow (outgoing), deny (routed)
+New profiles: skip
+
+To                         Action      From
+--                         ------      ----
+22/tcp                     ALLOW IN    Anywhere                  
+80/tcp                     ALLOW IN    Anywhere                  
+443/tcp                    ALLOW IN    Anywhere                  
+22/tcp (v6)                ALLOW IN    Anywhere (v6)             
+80/tcp (v6)                ALLOW IN    Anywhere (v6)             
+443/tcp (v6)               ALLOW IN    Anywhere (v6)             
+
+```
+
+### Cron job for deployer (crontab -l)
+```
+* * * * * /opt/taskpulse/scripts/healthcheck.sh
+```
+
+### Health log so far (failures expected: stack not deployed yet)
+```
+2026-12-05 07:53:23 FAIL http=000 https://taskpulse.local/health
+2026-12-05 07:56:01 FAIL http=000 https://taskpulse.local/health
+2026-12-05 07:57:02 FAIL http=000 https://taskpulse.local/health
+2026-12-05 07:58:01 FAIL http=000 https://taskpulse.local/health
+2026-12-05 07:59:01 FAIL http=000 https://taskpulse.local/health
+2026-12-05 08:00:01 FAIL http=000 https://taskpulse.local/health
+2026-12-05 08:01:01 FAIL http=000 https://taskpulse.local/health
+2026-12-05 08:02:03 FAIL http=000 https://taskpulse.local/health
+2026-12-05 08:03:02 FAIL http=000 https://taskpulse.local/health
+2026-12-05 08:04:01 FAIL http=000 https://taskpulse.local/health
+2026-12-05 08:05:02 FAIL http=000 https://taskpulse.local/health
+2026-12-05 08:06:02 FAIL http=000 https://taskpulse.local/health
+2026-12-05 08:07:02 FAIL http=000 https://taskpulse.local/health
+2026-12-05 08:08:02 FAIL http=000 https://taskpulse.local/health
+2026-12-05 08:09:02 FAIL http=000 https://taskpulse.local/health
+2026-12-05 08:10:02 FAIL http=000 https://taskpulse.local/health
+2026-12-05 08:11:02 FAIL http=000 https://taskpulse.local/health
+2026-12-05 08:12:02 FAIL http=000 https://taskpulse.local/health
+2026-12-05 08:13:02 FAIL http=000 https://taskpulse.local/health
+2026-12-05 08:14:01 FAIL http=000 https://taskpulse.local/health
+2026-12-05 08:15:02 FAIL http=000 https://taskpulse.local/health
+2026-12-05 08:16:02 FAIL http=000 https://taskpulse.local/health
+2026-12-05 08:17:02 FAIL http=000 https://taskpulse.local/health
+2026-12-05 08:18:02 FAIL http=000 https://taskpulse.local/health
+```
+
+### Troubleshooting ladder: "the site does not open"
+
+**Rung 1, name resolution**
+```
+$ getent hosts taskpulse.local
+127.0.0.1       taskpulse.local
+```
+**Rung 2, host reachable**
+```
+$ ping -c 2 127.0.0.1
+PING 127.0.0.1 (127.0.0.1) 56(84) bytes of data.
+64 bytes from 127.0.0.1: icmp_seq=1 ttl=64 time=0.432 ms
+64 bytes from 127.0.0.1: icmp_seq=2 ttl=64 time=0.057 ms
+
+--- 127.0.0.1 ping statistics ---
+2 packets transmitted, 2 received, 0% packet loss, time 1042ms
+rtt min/avg/max/mdev = 0.057/0.244/0.432/0.187 ms
+```
+**Rung 3, anything listening on 80/443**
+```
+$ sudo ss -tulpn | grep -E ":(80|443)\b"
+nothing listening on 80 or 443
+```
+**Rung 4, firewall allows 80/443**
+```
+$ sudo ufw status | grep -E "80|443"
+80/tcp                     ALLOW       Anywhere                  
+443/tcp                    ALLOW       Anywhere                  
+80/tcp (v6)                ALLOW       Anywhere (v6)             
+443/tcp (v6)               ALLOW       Anywhere (v6)             
+```
+**Rung 5, service running**
+```
+$ docker ps
+CONTAINER ID   IMAGE     COMMAND   CREATED   STATUS    PORTS     NAMES
+```
+**Rung 6, application layer**
+```
+$ curl -sk -m 5 https://taskpulse.local/health
+curl exit code: 7
+```
+
+**Diagnosis:** name, network and firewall are healthy (rungs 1, 2, 4). The first failing rung is 3: nothing listens on port 443, and docker ps is empty (rung 5), so the stack is simply not deployed yet. Rung 6 failed in about 2 ms with connection refused, which means no listener. A firewall drop would have hung until the timeout instead.

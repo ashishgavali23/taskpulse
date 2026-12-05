@@ -55,6 +55,10 @@ def ensure_schema():
 
 @app.get("/health")
 def health():
+    problem = config_problem()
+    if problem:
+        log.error("config check failed, missing: %s", problem)
+        return jsonify(status="error", reason="missing config: " + problem), 500
     try:
         ensure_schema()
         with db() as cur:
@@ -63,6 +67,17 @@ def health():
     except Exception as exc:  # any database problem means "not healthy"
         log.warning("health check failed: %s", exc)
         return jsonify(status="error", db="down"), 503
+
+
+REQUIRED_CONFIG = ["DB_HOST", "DB_NAME", "DB_USER", "DB_PASSWORD", "DB_PORT"]
+
+
+def config_problem():
+    """New in 1.2.0: refuse to report healthy when configuration is incomplete."""
+    if not os.getenv("DB_HOST"):
+        return None  # local development without a database host
+    missing = [key for key in REQUIRED_CONFIG if not os.getenv(key)]
+    return ", ".join(missing) or None
 
 
 @app.get("/api/version")

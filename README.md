@@ -4,7 +4,7 @@ A tiny task-tracking API. Your job is not to change the application but to
 build everything around it: image, stack, proxy, pipelines and releases.
 Follow the capstone task document for what to build.
 
-Current release: v1.0.0 (first working version)
+Current release: v1.1.0 (tasks now have a priority)
 
 ## Endpoints
 
@@ -12,8 +12,8 @@ Current release: v1.0.0 (first working version)
 |---|---|
 | `GET /health` | 200 `{"status":"ok","db":"up"}` when the database answers, otherwise 503 |
 | `GET /api/version` | `{"version": "...", "hostname": "..."}` |
-| `GET /api/tasks` | list of tasks |
-| `POST /api/tasks` | create a task from `{"title": "..."}`, returns 201 |
+| `GET /api/tasks` | list of tasks, each with a `priority` from 1 to 5 |
+| `POST /api/tasks` | create a task from `{"title": "...", "priority": 1-5}` (priority optional, default 3), returns 201 |
 
 ## Configuration (environment variables only)
 

@@ -1,0 +1,18 @@
+# secrets and local config
+.env
+.env.*
+!.env.example
+certs/
+*.pem
+*.key
+
+# runtime output
+logs/
+*.log
+.deploy/
+
+# python
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/

@@ -186,3 +186,44 @@ HTTP/1.1 503 SERVICE UNAVAILABLE
 {"db":"down","status":"error"}
 ```
 /health returns 200 while the database answers and 503 when it is down. Jenkins will use this answer as the deploy gate in Block 8.
+
+## Block 4: The Compose stack
+
+### Stack status (compose.yaml: db + api-a + api-b, edge-net + internal data-net, volume pgdata)
+```
+$ docker compose config -q
+config OK
+$ docker compose ps
+NAME                IMAGE             COMMAND                  SERVICE   CREATED         STATUS                   PORTS
+taskpulse-api-a-1   taskpulse:1.0.0   "gunicorn --bind 0.0…"   api-a     4 minutes ago   Up 4 minutes (healthy)   5000/tcp
+taskpulse-api-b-1   taskpulse:1.0.0   "gunicorn --bind 0.0…"   api-b     4 minutes ago   Up 4 minutes (healthy)   5000/tcp
+taskpulse-db-1      postgres:16.6     "docker-entrypoint.s…"   db        4 minutes ago   Up 4 minutes (healthy)   5432/tcp
+$ docker network inspect (internal flags)
+data-net internal: true
+edge-net internal: false
+```
+Database has no published port and sits only on the internal data-net. Both APIs use the same image (taskpulse:1.0.0, pinned, never latest), healthchecks, restart policy unless-stopped, limits 256 MB / 0.5 CPU. Secrets live only in .env (git-ignored); .env.example is committed.
+
+### Persistence proof
+Created three tasks (ids 1 to 3) through api-a, ran docker compose down (without -v), confirmed the volume still exists, ran docker compose up -d, and read the tasks back through api-b:
+```
+$ docker volume ls | grep pgdata
+local     taskpulse_pgdata
+$ GET /api/tasks via api-b
+[{"created_at":"2026-12-06T10:16:02.526695+00:00","id":1,"title":"first task"},{"created_at":"2026-12-06T10:16:05.371521+00:00","id":2,"title":"second task"},{"created_at":"2026-12-06T10:16:07.525396+00:00","id":3,"title":"third task"}]
+
+```
+docker compose down -v would also have deleted the named volume pgdata, so the database files and all three tasks would have been lost permanently. Plain down removes only containers and networks.
+
+### Isolation proof
+```
+1. edge-net-only container to db by name:
+socket.gaierror: [Errno -3] Temporary failure in name resolution
+2. edge-net-only container to db by IP (172.22.0.2):
+TimeoutError: timed out
+3. api-a (edge-net + data-net) to db by name:
+CONNECTED
+4. host machine to 127.0.0.1:5432:
+not reachable from host
+```
+Only containers attached to data-net can reach the database. A container on edge-net alone (the position nginx will have) cannot, by name or by IP.

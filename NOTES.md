@@ -122,3 +122,67 @@ curl exit code: 7
 ```
 
 **Diagnosis:** name, network and firewall are healthy (rungs 1, 2, 4). The first failing rung is 3: nothing listens on port 443, and docker ps is empty (rung 5), so the stack is simply not deployed yet. Rung 6 failed in about 2 ms with connection refused, which means no listener. A firewall drop would have hung until the timeout instead.
+
+## Block 3: The image
+
+### Size, layers and non-root user
+```
+$ docker image ls taskpulse
+IMAGE             ID             DISK USAGE   CONTENT SIZE   EXTRA
+taskpulse:1.0.0   0d2a90c376f7        201MB         49.3MB        
+$ docker history taskpulse:1.0.0
+IMAGE          CREATED          CREATED BY                                      SIZE      COMMENT
+0d2a90c376f7   34 seconds ago   CMD ["gunicorn" "--bind" "0.0.0.0:5000" "--w…   0B        buildkit.dockerfile.v0
+<missing>      34 seconds ago   EXPOSE [5000/tcp]                               0B        buildkit.dockerfile.v0
+<missing>      34 seconds ago   USER app                                        0B        buildkit.dockerfile.v0
+<missing>      34 seconds ago   COPY --chown=app:app app/ . # buildkit          16.4kB    buildkit.dockerfile.v0
+<missing>      18 hours ago     WORKDIR /app                                    8.19kB    buildkit.dockerfile.v0
+<missing>      18 hours ago     COPY /opt/venv /opt/venv # buildkit             11.4MB    buildkit.dockerfile.v0
+<missing>      18 hours ago     RUN |2 APP_VERSION=1.0.0 GIT_COMMIT=d32ac98 …   28.7kB    buildkit.dockerfile.v0
+<missing>      18 hours ago     RUN |2 APP_VERSION=1.0.0 GIT_COMMIT=d32ac98 …   41kB      buildkit.dockerfile.v0
+<missing>      18 hours ago     ENV PATH=/opt/venv/bin:/usr/local/bin:/usr/l…   0B        buildkit.dockerfile.v0
+<missing>      18 hours ago     LABEL org.opencontainers.image.version=1.0.0…   0B        buildkit.dockerfile.v0
+<missing>      18 hours ago     ARG GIT_COMMIT=d32ac98                          0B        buildkit.dockerfile.v0
+<missing>      18 hours ago     ARG APP_VERSION=1.0.0                           0B        buildkit.dockerfile.v0
+<missing>      22 months ago    CMD ["python3"]                                 0B        buildkit.dockerfile.v0
+<missing>      22 months ago    RUN /bin/sh -c set -eux;  for src in idle3 p…   16.4kB    buildkit.dockerfile.v0
+<missing>      22 months ago    RUN /bin/sh -c set -eux;   savedAptMark="$(a…   45.1MB    buildkit.dockerfile.v0
+<missing>      22 months ago    ENV PYTHON_SHA256=c909157bb25ec114e5869124cc…   0B        buildkit.dockerfile.v0
+<missing>      22 months ago    ENV PYTHON_VERSION=3.12.8                       0B        buildkit.dockerfile.v0
+<missing>      22 months ago    ENV GPG_KEY=7169605F62C751356D054A26A821E680…   0B        buildkit.dockerfile.v0
+<missing>      22 months ago    RUN /bin/sh -c set -eux;  apt-get update;  a…   10.4MB    buildkit.dockerfile.v0
+<missing>      22 months ago    ENV LANG=C.UTF-8                                0B        buildkit.dockerfile.v0
+<missing>      22 months ago    ENV PATH=/usr/local/bin:/usr/local/sbin:/usr…   0B        buildkit.dockerfile.v0
+<missing>      22 months ago    # debian.sh --arch 'amd64' out/ 'bookworm' '…   85.2MB    debuerreotype 0.15
+$ docker run --rm taskpulse:1.0.0 id
+uid=999(app) gid=999(app) groups=999(app)
+```
+Layers add up to about 152 MB uncompressed; compressed size is about 49 MB. Base image is pinned (python:3.12.8-slim-bookworm). Final stage runs as user app (uid 999).
+
+### Layer cache proof (one-line code change, dependencies not reinstalled)
+```
+#6 CACHED
+#7 [builder 4/5] COPY app/requirements.txt .
+#7 CACHED
+#8 [builder 5/5] RUN pip install --no-cache-dir -r requirements.txt  && pip uninstall -y pip  && find /opt/venv -type d -name __pycache__ -prune -exec rm -rf {} +
+#8 CACHED
+#9 [stage-1 4/6] COPY --from=builder /opt/venv /opt/venv
+#9 CACHED
+#10 CACHED
+#11 CACHED
+#12 CACHED
+#13 CACHED
+#14 [stage-1 6/6] COPY --chown=app:app app/ .
+```
+The pip install step is CACHED because requirements.txt is copied before the code, so only the COPY app/ layer and later ones rebuild.
+
+### Health endpoint against a throwaway database
+```
+=== DB up ===
+HTTP/1.1 200 OK
+{"db":"up","status":"ok"}
+=== DB stopped ===
+HTTP/1.1 503 SERVICE UNAVAILABLE
+{"db":"down","status":"error"}
+```
+/health returns 200 while the database answers and 503 when it is down. Jenkins will use this answer as the deploy gate in Block 8.

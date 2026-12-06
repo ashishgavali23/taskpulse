@@ -227,3 +227,92 @@ CONNECTED
 not reachable from host
 ```
 Only containers attached to data-net can reach the database. A container on edge-net alone (the position nginx will have) cannot, by name or by IP.
+
+## Block 5: Nginx reverse proxy
+
+### Setup
+nginx/nginx.conf is mounted read-only into nginx:1.27.3-alpine (compose.yaml). It has an upstream with api-a and api-b, forwarded headers (Host, X-Real-IP, X-Forwarded-For, X-Forwarded-Proto), explicit proxy timeouts, retry on error/timeout/502/503, HTTPS with a self-signed certificate for taskpulse.local (private key stays in git-ignored certs/), a 301 redirect from port 80, rate limiting of /api/ at 10 r/s (burst 5) answered with 429, and an access log that includes upstream=$upstream_addr. Ports are bound to 127.0.0.1. nginx -t was run before every reload.
+
+### Live checks
+```
+$ curl -sk -i https://taskpulse.local/health
+HTTP/1.1 200 OK
+{"db":"up","status":"ok"}
+$ curl -s -i http://taskpulse.local
+HTTP/1.1 301 Moved Permanently
+Location: https://taskpulse.local/
+$ 20 requests to /api/version, count per hostname
+     10 "hostname":"67b6d46c207e"
+     10 "hostname":"ea33a89a8ca5"
+$ nginx access log (which replica served each request)
+172.21.0.1 [06/Dec/2026:15:44:06 +0000] "GET /api/version HTTP/1.1" 200 upstream=172.21.0.3:5000 rt=0.004
+172.21.0.1 [06/Dec/2026:15:44:07 +0000] "GET /api/version HTTP/1.1" 200 upstream=172.21.0.2:5000 rt=0.009
+172.21.0.1 [06/Dec/2026:15:44:07 +0000] "GET /api/version HTTP/1.1" 200 upstream=172.21.0.3:5000 rt=0.009
+172.21.0.1 [06/Dec/2026:15:44:07 +0000] "GET /api/version HTTP/1.1" 200 upstream=172.21.0.2:5000 rt=0.004
+$ 100 fast requests, count per status
+     44 200
+     56 429
+```
+
+### Fault drill 1: both APIs stopped
+```
+=== 1. Break it: stop both APIs ===
+ Container taskpulse-api-a-1 Stopping 
+ Container taskpulse-api-b-1 Stopping 
+ Container taskpulse-api-a-1 Stopped 
+ Container taskpulse-api-b-1 Stopped 
+=== 2. Symptom ===
+HTTP/1.1 504 Gateway Time-out
+=== 3. Evidence: container status ===
+NAME                IMAGE                 COMMAND                  SERVICE   CREATED       STATUS                 PORTS
+taskpulse-db-1      postgres:16.6         "docker-entrypoint.s…"   db        5 hours ago   Up 5 hours (healthy)   5432/tcp
+taskpulse-nginx-1   nginx:1.27.3-alpine   "/docker-entrypoint.…"   nginx     5 hours ago   Up 5 hours (healthy)   127.0.0.1:80->80/tcp, 127.0.0.1:443->443/tcp
+=== 4. Evidence: nginx log ===
+2026/12/06 15:36:04 [error] 1807#1807: *561 upstream timed out (110: Operation timed out) while connecting to upstream, client: 172.21.0.1, server: taskpulse.local, request: "GET /health HTTP/1.1", upstream: "http://172.21.0.2:5000/health", host: "taskpulse.local"
+2026/12/06 15:36:04 [error] 1807#1807: *561 no live upstreams while connecting to upstream, client: 172.21.0.1, server: taskpulse.local, request: "GET /health HTTP/1.1", upstream: "http://taskpulse_api/health", host: "taskpulse.local"
+172.21.0.1 [06/Dec/2026:15:36:04 +0000] "GET /health HTTP/1.1" 502 upstream=172.21.0.2:5000, taskpulse_api rt=3.005
+2026/12/06 15:36:06 [warn] 1807#1807: *559 upstream server temporarily disabled while connecting to upstream, client: 172.21.0.1, server: taskpulse.local, request: "GET /api/version HTTP/1.1", upstream: "http://172.21.0.2:5000/api/version", host: "taskpulse.local"
+2026/12/06 15:36:06 [error] 1807#1807: *559 upstream timed out (110: Operation timed out) while connecting to upstream, client: 172.21.0.1, server: taskpulse.local, request: "GET /api/version HTTP/1.1", upstream: "http://172.21.0.2:5000/api/version", host: "taskpulse.local"
+172.21.0.1 [06/Dec/2026:15:36:06 +0000] "GET /api/version HTTP/1.1" 504 upstream=172.21.0.3:5000, 172.21.0.2:5000 rt=6.005
+=== 5. Recover: start the APIs again ===
+ Container taskpulse-db-1 Waiting 
+ Container taskpulse-db-1 Healthy 
+ Container taskpulse-api-b-1 Starting 
+ Container taskpulse-api-a-1 Starting 
+ Container taskpulse-api-b-1 Started 
+ Container taskpulse-api-a-1 Started 
+NAME                IMAGE                 COMMAND                  SERVICE   CREATED       STATUS                    PORTS
+taskpulse-api-a-1   taskpulse:1.0.0       "gunicorn --bind 0.0…"   api-a     5 hours ago   Up 20 seconds (healthy)   5000/tcp
+taskpulse-api-b-1   taskpulse:1.0.0       "gunicorn --bind 0.0…"   api-b     5 hours ago   Up 21 seconds (healthy)   5000/tcp
+taskpulse-db-1      postgres:16.6         "docker-entrypoint.s…"   db        5 hours ago   Up 5 hours (healthy)      5432/tcp
+taskpulse-nginx-1   nginx:1.27.3-alpine   "/docker-entrypoint.…"   nginx     5 hours ago   Up 5 hours (healthy)      127.0.0.1:80->80/tcp, 127.0.0.1:443->443/tcp
+=== 6. Test BEFORE any reload ===
+HTTP/1.1 200 OK
+```
+Diagnosis: nginx and db stayed healthy while api-a and api-b were gone (docker compose ps), so the fault is behind nginx. The log line upstream timed out (110) while connecting to upstream shows nginx could not reach the replicas; after both failed, no live upstreams produced a 502, and a request that tried both replicas ended in 504 after 6 s (two 3 s connect timeouts). Stopped containers do not refuse connections, they just do not answer, which is why it was a timeout. After docker compose start the site returned 200 without a reload because stop/start keeps the container IPs. nginx resolves api-a and api-b only at start-up, so a recreated container with a new IP needs nginx -t followed by nginx -s reload; deploy.sh must do this.
+
+### Fault drill 2: missing semicolon (tested on a copy, live site untouched)
+```
+$ diff nginx/nginx.conf /tmp/broken.conf
+52c52
+<         proxy_read_timeout    10s;
+---
+>         proxy_read_timeout    10s
+$ nginx -t on the broken copy
+nginx: [emerg] invalid number of arguments in "proxy_read_timeout" directive in /etc/nginx/nginx.conf:55
+nginx: configuration file /etc/nginx/nginx.conf test failed
+$ live site still answers
+HTTP/1.1 200 OK
+{"db":"up","status":"ok"}
+```
+Diagnosis: nginx -t names the directive (proxy_read_timeout) and reports the line after the missing semicolon (55 instead of 52), because it keeps reading the next lines as more arguments. Result: test failed, so no reload is done.
+
+### Incident: taskpulse.local stopped resolving
+After the stack was up, every request failed with http=000 and nginx logged nothing. Ladder: rung 1 failed (getent hosts printed nothing and /etc/hosts had no taskpulse line), rung 2 passed (curl -k https://127.0.0.1/health returned 200), rung 3 passed (ss showed 127.0.0.1:80 and :443 listening). Cause: WSL regenerated /etc/hosts and removed the entry. Fix: re-added 127.0.0.1 taskpulse.local. Prevention: set generateHosts = false under [network] in /etc/wsl.conf (takes effect after a WSL restart).
+
+### Health log after the fix
+```
+2026-12-06 15:42:01 OK   http=200 https://taskpulse.local/health
+2026-12-06 15:43:01 OK   http=200 https://taskpulse.local/health
+2026-12-06 15:44:02 OK   http=200 https://taskpulse.local/health
+```

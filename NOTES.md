@@ -316,3 +316,14 @@ After the stack was up, every request failed with http=000 and nginx logged noth
 2026-12-06 15:43:01 OK   http=200 https://taskpulse.local/health
 2026-12-06 15:44:02 OK   http=200 https://taskpulse.local/health
 ```
+
+## Block 6: GitHub Actions
+
+### Workflow
+.github/workflows/ci.yml runs on pushes to main and on every pull request. Job test uses a matrix of Python 3.11 and 3.12 (two parallel runs) with a pip cache. Job build builds the image without pushing it and runs only if test passed (needs: test). Job validate-config runs docker compose config -q and nginx -t. All actions are pinned to exact versions (actions/checkout@v4.2.2, actions/setup-python@v5.3.0).
+
+### Trap: nginx -t and the upstream names
+Without the containers, nginx -t fails with: host not found in upstream "api-a:5000". Fix: run nginx in a throwaway container with --add-host api-a:127.0.0.1 --add-host api-b:127.0.0.1, which writes fake entries into that container's own /etc/hosts, and a throwaway certificate generated with openssl in the job. Nothing needs to be running.
+
+### Blocked merge proof
+A ruleset on main requires a pull request and the four checks (test 3.11, test 3.12, build, validate-config). PR #7 added a deliberately failing test (assert 1 + 1 == 3). Result: both test runs failed, build was skipped, validate-config passed, and the Merge pull request button was disabled (screenshot kept). After removing the failing test all checks turned green and the merge was allowed.

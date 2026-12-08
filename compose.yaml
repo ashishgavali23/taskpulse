@@ -1,7 +1,7 @@
 name: taskpulse
 
 x-api: &api
-  image: taskpulse:${APP_VERSION}
+  image: ${REGISTRY:-127.0.0.1:5000}/taskpulse:${APP_VERSION}
   restart: unless-stopped
   environment:
     DB_HOST: db
@@ -60,6 +60,7 @@ services:
       - "127.0.0.1:443:443"
     volumes:
       - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./nginx/upstream.d:/etc/nginx/upstream.d:ro
       - ./certs:/etc/nginx/certs:ro
     networks:
       - edge-net

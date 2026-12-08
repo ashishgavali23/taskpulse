@@ -48,6 +48,7 @@ pipeline {
           docker compose --env-file .env.example config -q
           cid=$(docker create --add-host api-a:127.0.0.1 --add-host api-b:127.0.0.1 nginx:1.27.3-alpine sh -c "apk add -q --no-cache openssl && mkdir -p /etc/nginx/certs && openssl req -x509 -nodes -newkey rsa:2048 -days 1 -keyout /etc/nginx/certs/taskpulse.key -out /etc/nginx/certs/taskpulse.crt -subj /CN=taskpulse.local && nginx -t")
           docker cp nginx/nginx.conf "$cid":/etc/nginx/nginx.conf
+          docker cp nginx/upstream.d "$cid":/etc/nginx/
           docker start -a "$cid" && rc=0 || rc=$?
           docker rm -f "$cid" > /dev/null
           exit $rc
@@ -65,10 +66,7 @@ pipeline {
       when { branch 'main' }
       steps {
         withCredentials([string(credentialsId: 'taskpulse-db-password', variable: 'DB_PASSWORD')]) {
-          sh '''
-            echo "credential loaded, length ${#DB_PASSWORD}"
-            echo "scripts/deploy.sh is wired in here in Block 8"
-          '''
+          sh 'bash scripts/deploy.sh "$IMAGE_TAG"'
         }
       }
     }
@@ -79,6 +77,13 @@ pipeline {
           docker run --rm "$REGISTRY/$IMAGE:$IMAGE_TAG" id
           docker run --rm "$REGISTRY/$IMAGE:$IMAGE_TAG" python -c "import app; print('app imports ok')"
         '''
+      }
+    }
+
+    stage('Live smoke test') {
+      when { branch 'main' }
+      steps {
+        sh 'bash scripts/smoke.sh "$IMAGE_TAG"'
       }
     }
   }

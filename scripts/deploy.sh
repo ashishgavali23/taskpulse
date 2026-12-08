@@ -56,129 +56,91 @@ trap write_note EXIT
 # ---- helpers ----
 dc() { docker compose -p taskpulse --project-directory "$DEPLOY_DIR" -f "$DEPLOY_DIR/compose.yaml" "$@"; }
 cid() { docker inspect --format '{{.Id}}' "taskpulse-$1-1" 2>/dev/null; }
-health_status() { docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$1" 2>/dev/null; }
 
-# wait until the replica's healthcheck says healthy (fail fast on unhealthy, give up after GATE_SECONDS)
+nginx_reload() {
+  docker inspect taskpulse-nginx-1 > /dev/null 2>&1 || return 0
+  docker exec taskpulse-nginx-1 nginx -t > /dev/null 2>&1 \
+    && docker exec taskpulse-nginx-1 nginx -s reload > /dev/null 2>&1
+}
+
+# rewrite the server list nginx uses, then reload nginx
+set_servers() {
+  local f="$DEPLOY_DIR/nginx/upstream.d/servers.conf" r
+  : > "$f"
+  for r in "$@"; do echo "server $r:5000;" >> "$f"; done
+  nginx_reload
+}
+
+healthy() { [ "$(docker inspect --format '{{.State.Health.Status}}' "taskpulse-$1-1" 2>/dev/null)" = "healthy" ]; }
+
+# healthy within GATE_SECONDS, and still healthy a few seconds later
 wait_healthy() {
-  local svc="$1" id status="" waited=0
-  id="$(cid "$svc")"
-  while [ "$waited" -lt "$GATE_SECONDS" ]; do
-    status="$(health_status "$id")"
-    case "$status" in
-      healthy)
-        log "[$svc] healthy after ${waited}s"
-        return 0 ;;
-      unhealthy)
-        CAUSE="$svc became unhealthy after ${waited}s: $(docker logs --tail 30 "$id" 2>&1 | grep -E 'check failed|ERROR' | tail -1 | cut -c1-220)"
-        return 1 ;;
-    esac
+  local end=$(( $(date +%s) + GATE_SECONDS ))
+  while [ "$(date +%s)" -lt "$end" ]; do
+    if healthy "$1"; then
+      sleep 8
+      healthy "$1" && return 0
+      return 1
+    fi
     sleep 2
-    waited=$((waited + 2))
   done
-  CAUSE="$svc not healthy within ${GATE_SECONDS}s (last status: ${status:-unknown})"
   return 1
 }
 
-# write the nginx server list (one replica optionally "down"), test it, reload nginx
-set_upstream() {
-  local a="" b=""
-  if [ "${1:-}" = "api-a" ]; then a=" down"; fi
-  if [ "${1:-}" = "api-b" ]; then b=" down"; fi
-  printf 'server api-a:5000%s;\nserver api-b:5000%s;\n' "$a" "$b" > "$DEPLOY_DIR/nginx/upstream.d/servers.conf"
-  docker exec taskpulse-nginx-1 nginx -t > /dev/null 2>&1 && docker exec taskpulse-nginx-1 nginx -s reload > /dev/null 2>&1
+current_tag() {
+  docker inspect --format '{{.Config.Image}}' taskpulse-api-a-1 2>/dev/null | sed 's/.*://'
 }
 
-# take one replica out of rotation, replace it, wait for health, put it back
-update_replica() {
-  local svc="$1" tag="$2"
-  log "[$svc] out of rotation, updating to $tag"
-  set_upstream "$svc" || { CAUSE="nginx rejected its config while draining $svc"; return 1; }
-  sleep "$DRAIN_SECONDS"
-  APP_VERSION="$tag" dc up -d --no-deps "$svc" > /dev/null || { CAUSE="docker compose could not start $svc with tag $tag"; return 1; }
-  wait_healthy "$svc" || return 1
-  # reloading nginx re-resolves the container names, so a new IP is picked up here
-  set_upstream "" || { CAUSE="nginx rejected its config when putting $svc back"; return 1; }
-  log "[$svc] back in rotation on $tag"
+fail() { CAUSE="$1"; echo "ERROR: $1" >&2; }
+
+# put the previous tag back on both replicas
+undo() {
+  if [ -z "$PREVIOUS" ]; then log "no previous tag, nothing to put back"; return 1; fi
+  log "putting $PREVIOUS back"
+  export APP_VERSION="$PREVIOUS"
+  dc up -d --no-deps --force-recreate api-a api-b || return 1
+  wait_healthy api-a && wait_healthy api-b || return 1
+  set_servers api-a api-b
 }
 
-# put the previous tag back on every replica we touched (last touched first)
-restore() {
-  local saved="$CAUSE" i svc
-  RESULT="FAILED (rolled back to $PREVIOUS)"
-  for (( i=${#TOUCHED[@]}-1; i>=0; i-- )); do
-    svc="${TOUCHED[$i]}"
-    log "restoring $svc to $PREVIOUS"
-    if ! update_replica "$svc" "$PREVIOUS"; then
-      RESULT="FAILED (rollback of $svc also failed: manual action needed)"
-      CAUSE="$saved; rollback problem: $CAUSE"
-      return
-    fi
-  done
-  CAUSE="$saved"
-}
+# ---- copy config from the repo to the deploy folder ----
+cp "$SRC_DIR/compose.yaml" "$DEPLOY_DIR/compose.yaml"
+cp "$SRC_DIR/nginx/nginx.conf" "$DEPLOY_DIR/nginx/nginx.conf"
+[ -f "$DEPLOY_DIR/nginx/upstream.d/servers.conf" ] || cp "$SRC_DIR/nginx/upstream.d/servers.conf" "$DEPLOY_DIR/nginx/upstream.d/"
 
-# ---- 1. remember what is running now ----
-log "deploying $IMAGE (who: $WHO)"
-if docker inspect taskpulse-api-a-1 > /dev/null 2>&1; then
-  PREVIOUS="$(docker inspect --format '{{.Config.Image}}' taskpulse-api-a-1)"
-  PREVIOUS="${PREVIOUS##*:}"
-  echo "$PREVIOUS" > "$DEPLOY_DIR/.deploy/previous_tag"
-  log "currently running: $PREVIOUS (saved to .deploy/previous_tag)"
-else
-  log "no running stack found: initial deploy"
-fi
+# ---- remember what runs now ----
+PREVIOUS="$(current_tag)"
+[ -n "$PREVIOUS" ] && echo "$PREVIOUS" > "$DEPLOY_DIR/.deploy/previous_tag"
 
-# ---- 2. pull; stop at once if the tag does not exist ----
+# ---- pull the new tag, stop at once if missing ----
 log "pulling $IMAGE"
-if ! docker pull "$IMAGE" > /dev/null; then
-  RESULT="FAILED (nothing was changed)"
-  CAUSE="image $IMAGE does not exist in the registry"
-  log "ERROR: $CAUSE"
-  exit 1
-fi
+docker pull "$IMAGE" > /dev/null 2>&1 || { fail "image $IMAGE not found in registry"; exit 1; }
 
-# ---- 3. put the deploy files in place (skipped when run from /opt/taskpulse, e.g. rollback) ----
-if [ "$SRC_DIR" != "$DEPLOY_DIR" ]; then
-  cp "$SRC_DIR/compose.yaml" "$DEPLOY_DIR/compose.yaml"
-  cp "$SRC_DIR/nginx/nginx.conf" "$DEPLOY_DIR/nginx/nginx.conf"
-  cp "$SRC_DIR/scripts/deploy.sh" "$SRC_DIR/scripts/rollback.sh" "$SRC_DIR/scripts/smoke.sh" "$DEPLOY_DIR/scripts/"
-  chmod 755 "$DEPLOY_DIR/scripts/deploy.sh" "$DEPLOY_DIR/scripts/rollback.sh" "$DEPLOY_DIR/scripts/smoke.sh"
-fi
-printf 'server api-a:5000;\nserver api-b:5000;\n' > "$DEPLOY_DIR/nginx/upstream.d/servers.conf"
-
-# ---- 4a. initial deploy: bring up the whole stack ----
+# ---- first deploy: nothing running yet ----
 if [ -z "$PREVIOUS" ]; then
-  log "starting the whole stack with $TAG"
-  if dc up -d > /dev/null; then
-    for svc in api-a api-b; do
-      wait_healthy "$svc" || { RESULT="FAILED (initial deploy)"; log "ERROR: $CAUSE"; exit 1; }
-    done
-    RESULT="SUCCESS (initial deploy)"
-    log "$RESULT"
+  log "initial deploy"
+  set_servers api-a api-b
+  if dc up -d && wait_healthy api-a && wait_healthy api-b; then
+    nginx_reload
+    RESULT="SUCCESS (initial deploy of $TAG)"
     exit 0
   fi
-  RESULT="FAILED (initial deploy)"
-  CAUSE="docker compose up failed (a dependency did not become healthy)"
-  log "ERROR: $CAUSE"
+  fail "initial deploy did not become healthy"
   exit 1
 fi
 
-# ---- 4b. rolling update: one replica at a time ----
-dc up -d --no-deps db nginx > /dev/null || { CAUSE="could not start db and nginx"; log "ERROR: $CAUSE"; exit 1; }
-if ! { docker exec taskpulse-nginx-1 nginx -t > /dev/null 2>&1 && docker exec taskpulse-nginx-1 nginx -s reload > /dev/null 2>&1; }; then
-  CAUSE="nginx rejected the deployed configuration"
-  log "ERROR: $CAUSE"
-  exit 1
-fi
-
-for svc in api-a api-b; do
-  TOUCHED+=("$svc")
-  if ! update_replica "$svc" "$TAG"; then
-    log "FAILED: $CAUSE"
-    restore
-    log "$RESULT"
+# ---- rolling update: one replica at a time ----
+for pair in "api-a api-b" "api-b api-a"; do
+  set -- $pair
+  log "updating $1 (traffic goes to $2 only)"
+  set_servers "$2"
+  sleep "$DRAIN_SECONDS"
+  if ! dc up -d --no-deps --force-recreate "$1" || ! wait_healthy "$1"; then
+    fail "$1 did not stay healthy with $TAG within ${GATE_SECONDS}s"
+    if undo; then CAUSE="$CAUSE; $PREVIOUS put back"; else CAUSE="$CAUSE; rollback also failed"; fi
     exit 1
   fi
+  set_servers api-a api-b
 done
 
 RESULT="SUCCESS (api-a and api-b now run $TAG)"

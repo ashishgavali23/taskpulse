@@ -4,7 +4,12 @@ A tiny task-tracking API. Your job is not to change the application but to
 build everything around it: image, stack, proxy, pipelines and releases.
 Follow the capstone task document for what to build.
 
+HEAD
 Current release: v1.1.0 (tasks now have a priority)
+
+Current release: v1.0.0 (stable, first release)
+
+main
 
 ## Endpoints
 

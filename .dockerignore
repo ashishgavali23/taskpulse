@@ -1,0 +1,15 @@
+.git
+.env
+.env.*
+certs/
+logs/
+.deploy/
+.venv/
+**/__pycache__/
+**/*.pyc
+.pytest_cache/
+NOTES.md
+README.md
+scripts/
+app/test_app.py
+app/requirements-dev.txt

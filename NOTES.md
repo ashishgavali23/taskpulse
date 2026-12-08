@@ -327,3 +327,55 @@ Without the containers, nginx -t fails with: host not found in upstream "api-a:5
 
 ### Blocked merge proof
 A ruleset on main requires a pull request and the four checks (test 3.11, test 3.12, build, validate-config). PR #7 added a deliberately failing test (assert 1 + 1 == 3). Result: both test runs failed, build was skipped, validate-config passed, and the Merge pull request button was disabled (screenshot kept). After removing the failing test all checks turned green and the merge was allowed.
+
+## Block 7: Jenkins pipeline
+
+### Setup
+Local registry registry:2.8.3 on 127.0.0.1:5000 with volume registry_data. Jenkins runs as taskpulse-jenkins:2.541.3 (built from jenkins/Dockerfile: pinned jenkins/jenkins:2.541.3-lts-jdk17 plus the Docker CLI and Compose plugin) on 127.0.0.1:8081 with the persistent jenkins_home volume from Module 9, the host Docker socket, extra groups 1001 (docker) and 1002 (taskpulse), and /opt/taskpulse mounted at the same path. A multibranch pipeline on the GitHub repository polls every 2 minutes because a webhook cannot reach a local Jenkins.
+
+### What mounting the Docker socket allows
+1. Mounting /var/run/docker.sock lets anything inside the Jenkins container send commands to the host Docker daemon: start or stop any container, mount any host path and run privileged containers, which is effectively root on the host.
+2. So anyone who can edit a Jenkinsfile or run a job can take over the machine; there is no isolation boundary between Jenkins and the host.
+3. It is acceptable only here because this is a local lab: Jenkins listens on 127.0.0.1 only, there is one trusted user and no production data. Real setups use rootless or remote build agents, BuildKit or Kaniko, or a restricted Docker API.
+
+### Traps
+- Bind-mount paths are resolved by the host Docker daemon, not by the Jenkins container, so the workspace path does not exist for the daemon. The Test and Config checks stages use docker create plus docker cp, which streams files through the Docker API.
+- The stock Jenkins image has no Docker CLI, hence the custom image.
+
+### Pipeline
+Stages: Checkout, Test, Build, Config checks, Push to local registry, Deploy (main only), Smoke test, plus post blocks. Images are tagged BUILD_NUMBER-SHORT_COMMIT, never latest. The database password is bound with withCredentials from the Jenkins credentials store (ID taskpulse-db-password); the job only prints its length, and Jenkins would mask the value as **** if it were printed.
+
+### Green builds: images in the registry
+$ curl -s http://127.0.0.1:5000/v2/taskpulse/tags/list
+{"name":"taskpulse","tags":["1.0.0","2-2d661ab","1-2d661ab"]}
+
+Builds 1 and 2 of feature/jenkins-pipeline passed every stage; each build pushed one image.
+
+### Red build on purpose (branch feature/jenkins-red-demo)
+A missing semicolon was committed in nginx/nginx.conf. Key lines of the console log:
+
+[8m[0m[Pipeline] { (Config checks)
+2026/12/08 04:37:04 [emerg] 1#1: invalid number of arguments in "proxy_read_timeout" directive in /etc/nginx/nginx.conf:55
+nginx: [emerg] invalid number of arguments in "proxy_read_timeout" directive in /etc/nginx/nginx.conf:55
+nginx: configuration file /etc/nginx/nginx.conf test failed
+Stage "Push to local registry" skipped due to earlier failure(s)
+Stage "Deploy" skipped due to earlier failure(s)
+Stage "Smoke test" skipped due to earlier failure(s)
+Pipeline FAILED on branch feature/jenkins-red-demo
+ERROR: script returned exit code 1
+Finished: FAILURE
+Builds 1 and 2 of feature/jenkins-pipeline passed every stage; each build pushed one image.
+
+### Red build on purpose (branch feature/jenkins-red-demo)
+A missing semicolon was committed in nginx/nginx.conf. Key lines of the console log:
+[8m[0m[Pipeline] { (Config checks)
+2026/12/08 04:37:04 [emerg] 1#1: invalid number of arguments in "proxy_read_timeout" directive in /etc/nginx/nginx.conf:55
+nginx: [emerg] invalid number of arguments in "proxy_read_timeout" directive in /etc/nginx/nginx.conf:55
+nginx: configuration file /etc/nginx/nginx.conf test failed
+Stage "Push to local registry" skipped due to earlier failure(s)
+Stage "Deploy" skipped due to earlier failure(s)
+Stage "Smoke test" skipped due to earlier failure(s)
+Pipeline FAILED on branch feature/jenkins-red-demo
+ERROR: script returned exit code 1
+Finished: FAILURE
+Explanation: Test and Build passed because the application is unchanged. The Config checks stage ran nginx -t in a throwaway container and failed with exit code 1, so Jenkins marked the build red, skipped Push, Deploy and Smoke test, and ran the failure post block. The registry tag list stayed the same, so a broken configuration can never be pushed or deployed.

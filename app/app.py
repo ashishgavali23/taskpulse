@@ -50,6 +50,11 @@ def ensure_schema():
             "title TEXT NOT NULL, "
             "created_at TIMESTAMPTZ NOT NULL DEFAULT now())"
         )
+        # Added in 1.1.0. A default value keeps older versions working.
+        cur.execute(
+            "ALTER TABLE tasks ADD COLUMN IF NOT EXISTS "
+            "priority INTEGER NOT NULL DEFAULT 3"
+        )
     _schema_ready = True
 
 
@@ -78,13 +83,18 @@ def list_tasks():
     try:
         ensure_schema()
         with db() as cur:
-            cur.execute("SELECT id, title, created_at FROM tasks ORDER BY id")
+            cur.execute(
+                "SELECT id, title, priority, created_at FROM tasks ORDER BY id"
+            )
             rows = cur.fetchall()
     except Exception as exc:
         log.error("list_tasks failed: %s", exc)
         return jsonify(error="database unavailable"), 503
     return jsonify(
-        [{"id": r[0], "title": r[1], "created_at": r[2].isoformat()} for r in rows]
+        [
+            {"id": r[0], "title": r[1], "priority": r[2], "created_at": r[3].isoformat()}
+            for r in rows
+        ]
     )
 
 
@@ -94,19 +104,30 @@ def create_task():
     title = str(data.get("title", "")).strip()
     if not title:
         return jsonify(error="title is required"), 400
+    priority = data.get("priority", 3)
+    if not isinstance(priority, int) or isinstance(priority, bool) or not 1 <= priority <= 5:
+        return jsonify(error="priority must be an integer from 1 to 5"), 400
     try:
         ensure_schema()
         with db() as cur:
             cur.execute(
-                "INSERT INTO tasks (title) VALUES (%s) RETURNING id, created_at",
-                (title,),
+                "INSERT INTO tasks (title, priority) VALUES (%s, %s) "
+                "RETURNING id, created_at",
+                (title, priority),
             )
             task_id, created_at = cur.fetchone()
     except Exception as exc:
         log.error("create_task failed: %s", exc)
         return jsonify(error="database unavailable"), 503
     return (
-        jsonify({"id": task_id, "title": title, "created_at": created_at.isoformat()}),
+        jsonify(
+            {
+                "id": task_id,
+                "title": title,
+                "priority": priority,
+                "created_at": created_at.isoformat(),
+            }
+        ),
         201,
     )
 

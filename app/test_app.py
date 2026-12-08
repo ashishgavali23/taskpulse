@@ -21,10 +21,10 @@ class FakeDB:
     def execute(self, sql, params=None):
         s = " ".join(sql.split()).upper()
         if s.startswith("INSERT INTO TASKS"):
-            row = (len(self.tasks) + 1, params[0], datetime.now(timezone.utc))
+            row = (len(self.tasks) + 1, params[0], params[1], datetime.now(timezone.utc))
             self.tasks.append(row)
-            self._last = (row[0], row[2])  # RETURNING id, created_at
-        elif s.startswith("SELECT ID, TITLE, CREATED_AT"):
+            self._last = (row[0], row[3])  # RETURNING id, created_at
+        elif s.startswith("SELECT ID, TITLE, PRIORITY, CREATED_AT"):
             self._rows = list(self.tasks)
 
     def fetchone(self):
@@ -93,3 +93,21 @@ def test_created_task_appears_in_list(fake, client):
     client.post("/api/tasks", json={"title": "second"})
     titles = [t["title"] for t in client.get("/api/tasks").get_json()]
     assert titles == ["first", "second"]
+
+
+def test_priority_defaults_to_three(fake, client):
+    resp = client.post("/api/tasks", json={"title": "no priority given"})
+    assert resp.status_code == 201
+    assert resp.get_json()["priority"] == 3
+
+
+def test_priority_is_stored_and_listed(fake, client):
+    client.post("/api/tasks", json={"title": "urgent", "priority": 1})
+    tasks = client.get("/api/tasks").get_json()
+    assert tasks[0]["priority"] == 1
+
+
+def test_invalid_priority_returns_400(fake, client):
+    for bad in (0, 6, "high", True):
+        resp = client.post("/api/tasks", json={"title": "x", "priority": bad})
+        assert resp.status_code == 400
